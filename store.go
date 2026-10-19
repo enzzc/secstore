@@ -33,11 +33,13 @@ type DB interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
+// Store reads and writes envelope-encrypted secrets, scoped by org.
 type Store struct {
 	db DB
 	kw KeyWrapper
 }
 
+// New returns a Store that keeps secrets in db and wraps their DEKs with kw.
 func New(db DB, kw KeyWrapper) *Store {
 	return &Store{db: db, kw: kw}
 }

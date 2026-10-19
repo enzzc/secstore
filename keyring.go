@@ -57,10 +57,12 @@ func NewKeyring(primaryID string, keys map[string][]byte) (*Keyring, error) {
 // PrimaryID returns the ID of the key used to wrap new DEKs.
 func (k *Keyring) PrimaryID() string { return k.primary }
 
+// Wrap encrypts dek with the primary key and returns the primary key's ID.
 func (k *Keyring) Wrap(_ context.Context, dek, aad []byte) (string, []byte, error) {
 	return k.primary, k.aeads[k.primary].Seal(nil, nil, dek, aad), nil
 }
 
+// Unwrap decrypts a DEK wrapped by the key kekID, which must be in the ring.
 func (k *Keyring) Unwrap(_ context.Context, kekID string, wrapped, aad []byte) ([]byte, error) {
 	aead, ok := k.aeads[kekID]
 	if !ok {
