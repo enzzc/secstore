@@ -4,6 +4,8 @@ updates:
     directory: "/"
     schedule:
       interval: "daily"
+    cooldown:
+      default-days: 10
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:
