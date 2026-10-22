@@ -19,6 +19,10 @@ import (
 // ErrNotFound is returned when no secret exists for an org and key.
 var ErrNotFound = errors.New("secstore: not found")
 
+// ErrExists is returned by Create when a secret already exists for an org
+// and key.
+var ErrExists = errors.New("secstore: already exists")
+
 // Schema creates the table used by Store. Store.Migrate runs it; projects
 // with their own migration tool can copy schema.sql instead.
 //
@@ -49,9 +53,17 @@ func (s *Store) WithDB(db DB) *Store {
 	return &Store{db: db, kw: s.kw}
 }
 
-// Migrate creates the secrets table if it doesn't exist.
+// Migrate creates the secrets table if it doesn't exist. It is safe to call
+// from several processes starting at once.
 func (s *Store) Migrate(ctx context.Context) error {
 	_, err := s.db.Exec(ctx, Schema)
+	// Concurrent first runs can race on catalog inserts despite "if not
+	// exists". Schema runs as one implicit transaction, so a unique_violation
+	// means another caller has just committed all of it.
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return nil
+	}
 	return err
 }
 
@@ -75,6 +87,29 @@ func (s *Store) Put(ctx context.Context, orgID int64, key string, plaintext []by
 	)
 	if err != nil {
 		return fmt.Errorf("secstore: put: %w", err)
+	}
+	return nil
+}
+
+// Create encrypts plaintext and stores it under (orgID, key), or returns
+// ErrExists if a secret is already stored there. Unlike Put, it never
+// replaces an existing value.
+func (s *Store) Create(ctx context.Context, orgID int64, key string, plaintext []byte) error {
+	sl, err := seal(ctx, s.kw, orgID, key, plaintext)
+	if err != nil {
+		return err
+	}
+	tag, err := s.db.Exec(ctx, `
+		insert into secstore_secrets (org_id, k, format, kek_id, dek_wrapped, ciphertext)
+		values ($1, $2, $3, $4, $5, $6)
+		on conflict (org_id, k) do nothing`,
+		orgID, key, sl.format, sl.kekID, sl.dekWrapped, sl.ciphertext,
+	)
+	if err != nil {
+		return fmt.Errorf("secstore: create: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrExists
 	}
 	return nil
 }

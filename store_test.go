@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -70,6 +71,26 @@ func TestStore(t *testing.T) {
 	}
 	if _, err := s.Get(ctx, 43, "k"); err != nil {
 		t.Fatalf("delete leaked across orgs: %v", err)
+	}
+}
+
+func TestCreate(t *testing.T) {
+	ctx := context.Background()
+	s := New(testDB(t), testKeyring(t))
+
+	if err := s.Create(ctx, 42, "k", []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Create(ctx, 42, "k", []byte("v2")); !errors.Is(err, ErrExists) {
+		t.Fatalf("second Create: %v", err)
+	}
+	got, err := s.Get(ctx, 42, "k")
+	if err != nil || string(got) != "v1" {
+		t.Fatalf("Get after failed Create = %q, %v", got, err)
+	}
+	// Same key in another org is a different secret.
+	if err := s.Create(ctx, 43, "k", []byte("other org")); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -165,4 +186,60 @@ func mustKeyring(t *testing.T, primary string, keys map[string][]byte) *Keyring 
 		t.Fatal(err)
 	}
 	return kr
+}
+
+// Concurrent first-time Migrate calls race on catalog inserts even with
+// "if not exists"; none of them may fail.
+func TestMigrateConcurrent(t *testing.T) {
+	url := os.Getenv("SECSTORE_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("SECSTORE_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	admin, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = admin.Close(ctx) })
+
+	for round := range 20 {
+		migrateRound(ctx, t, admin, url, round)
+	}
+}
+
+// migrateRound runs Migrate from n connections at once against a fresh
+// schema.
+func migrateRound(ctx context.Context, t *testing.T, admin *pgx.Conn, url string, round int) {
+	t.Helper()
+	const n = 8
+	schema := fmt.Sprintf("secstore_migrate_test_%d", round)
+	if _, err := admin.Exec(ctx, "create schema "+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = admin.Exec(ctx, "drop schema "+schema+" cascade") })
+
+	cfg, err := pgx.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RuntimeParams["search_path"] = schema
+	conns := make([]*pgx.Conn, n)
+	for i := range conns {
+		if conns[i], err = pgx.ConnectConfig(ctx, cfg.Copy()); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conns[i].Close(ctx) }()
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i, c := range conns {
+		wg.Go(func() { errs[i] = New(c, nil).Migrate(ctx) })
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+	}
 }
