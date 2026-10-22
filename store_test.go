@@ -73,6 +73,26 @@ func TestStore(t *testing.T) {
 	}
 }
 
+func TestCreate(t *testing.T) {
+	ctx := context.Background()
+	s := New(testDB(t), testKeyring(t))
+
+	if err := s.Create(ctx, 42, "k", []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Create(ctx, 42, "k", []byte("v2")); !errors.Is(err, ErrExists) {
+		t.Fatalf("second Create: %v", err)
+	}
+	got, err := s.Get(ctx, 42, "k")
+	if err != nil || string(got) != "v1" {
+		t.Fatalf("Get after failed Create = %q, %v", got, err)
+	}
+	// Same key in another org is a different secret.
+	if err := s.Create(ctx, 43, "k", []byte("other org")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStoreRejectsSwappedRows(t *testing.T) {
 	ctx := context.Background()
 	db := testDB(t)
