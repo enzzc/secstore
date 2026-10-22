@@ -53,9 +53,17 @@ func (s *Store) WithDB(db DB) *Store {
 	return &Store{db: db, kw: s.kw}
 }
 
-// Migrate creates the secrets table if it doesn't exist.
+// Migrate creates the secrets table if it doesn't exist. It is safe to call
+// from several processes starting at once.
 func (s *Store) Migrate(ctx context.Context) error {
 	_, err := s.db.Exec(ctx, Schema)
+	// Concurrent first runs can race on catalog inserts despite "if not
+	// exists". Schema runs as one implicit transaction, so a unique_violation
+	// means another caller has just committed all of it.
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return nil
+	}
 	return err
 }
 
