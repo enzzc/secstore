@@ -56,16 +56,17 @@ func (s *Store) WithDB(db DB) *Store {
 // Migrate creates the secrets table if it doesn't exist. It is safe to call
 // from several processes starting at once.
 func (s *Store) Migrate(ctx context.Context) error {
-	_, err := s.db.Exec(ctx, Schema)
-	// Concurrent first runs can race on catalog inserts despite "if not
-	// exists". Schema runs as one implicit transaction, so a unique_violation
-	// means another caller has just committed all of it.
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-		return nil
-	}
+	// "if not exists" doesn't stop concurrent first runs from failing on
+	// each other's catalog entries, so serialize them. The statements run as
+	// one implicit transaction, which holds the lock until the schema is
+	// committed; later callers then find the table and do nothing.
+	_, err := s.db.Exec(ctx, migrateLock+Schema)
 	return err
 }
+
+// migrateLock serializes Migrate calls. The key is arbitrary but fixed
+// ("secstore" in ASCII).
+const migrateLock = "select pg_advisory_xact_lock(8315161634535338597);\n"
 
 // Put encrypts plaintext and stores it under (orgID, key), replacing any
 // existing value.
