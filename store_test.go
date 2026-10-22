@@ -203,13 +203,13 @@ func TestMigrateConcurrent(t *testing.T) {
 	t.Cleanup(func() { _ = admin.Close(ctx) })
 
 	for round := range 20 {
-		migrateRound(t, ctx, admin, url, round)
+		migrateRound(ctx, t, admin, url, round)
 	}
 }
 
 // migrateRound runs Migrate from n connections at once against a fresh
 // schema.
-func migrateRound(t *testing.T, ctx context.Context, admin *pgx.Conn, url string, round int) {
+func migrateRound(ctx context.Context, t *testing.T, admin *pgx.Conn, url string, round int) {
 	t.Helper()
 	const n = 8
 	schema := fmt.Sprintf("secstore_migrate_test_%d", round)
@@ -228,7 +228,7 @@ func migrateRound(t *testing.T, ctx context.Context, admin *pgx.Conn, url string
 		if conns[i], err = pgx.ConnectConfig(ctx, cfg.Copy()); err != nil {
 			t.Fatal(err)
 		}
-		defer conns[i].Close(ctx)
+		defer func() { _ = conns[i].Close(ctx) }()
 	}
 
 	var wg sync.WaitGroup
