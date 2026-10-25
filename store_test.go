@@ -211,7 +211,7 @@ func TestMigrateConcurrent(t *testing.T) {
 // schema.
 func migrateRound(ctx context.Context, t *testing.T, admin *pgx.Conn, url string, round int) {
 	t.Helper()
-	const n = 8
+	const n = 32
 	schema := fmt.Sprintf("secstore_migrate_test_%d", round)
 	if _, err := admin.Exec(ctx, "create schema "+schema); err != nil {
 		t.Fatal(err)
