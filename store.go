@@ -1,7 +1,8 @@
 // Package secstore is a small envelope-encrypted secret store on top of
 // PostgreSQL.
 //
-// Every secret gets its own random AES-256-GCM data encryption key (DEK).
+// Secrets are versioned: every write adds an immutable version, and every
+// version gets its own random AES-256-GCM data encryption key (DEK).
 // The DEK is wrapped by a key encryption key (KEK) provided by a KeyWrapper
 // and stored next to the ciphertext. Postgres only ever sees ciphertext.
 package secstore
@@ -11,12 +12,14 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// ErrNotFound is returned when no secret exists for an org and key.
+// ErrNotFound is returned when no secret (or no such version of it) exists
+// for an org and key.
 var ErrNotFound = errors.New("secstore: not found")
 
 // ErrExists is returned by Create when a secret already exists for an org
@@ -37,7 +40,30 @@ type DB interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// Store reads and writes envelope-encrypted secrets, scoped by org.
+// Secret is one decrypted version of a secret.
+type Secret struct {
+	Version   int
+	Value     []byte
+	CreatedAt time.Time
+}
+
+// Info describes a secret without decrypting it.
+type Info struct {
+	Key       string
+	Version   int       // latest version
+	CreatedAt time.Time // when version 1 was stored
+	UpdatedAt time.Time // when the latest version was stored
+}
+
+// VersionInfo describes one version of a secret without decrypting it.
+type VersionInfo struct {
+	Version   int
+	CreatedAt time.Time
+}
+
+// Store reads and writes envelope-encrypted secrets, scoped by org. Every
+// write stores a new immutable version; reads return the latest unless asked
+// for a specific one.
 type Store struct {
 	db DB
 	kw KeyWrapper
@@ -68,74 +94,174 @@ func (s *Store) Migrate(ctx context.Context) error {
 // ("secstore" in ASCII).
 const migrateLock = "select pg_advisory_xact_lock(8315161634535338597);\n"
 
-// Put encrypts plaintext and stores it under (orgID, key), replacing any
-// existing value.
-func (s *Store) Put(ctx context.Context, orgID int64, key string, plaintext []byte) error {
-	sl, err := seal(ctx, s.kw, orgID, key, plaintext)
-	if err != nil {
-		return err
+// putAttempts bounds how many times Put retries after losing a race with a
+// concurrent Put on the same key.
+const putAttempts = 10
+
+// Put encrypts plaintext and stores it as a new version of (orgID, key),
+// keeping earlier versions. It returns the new version number, starting at 1.
+func (s *Store) Put(ctx context.Context, orgID int64, key string, plaintext []byte) (int, error) {
+	for range putAttempts {
+		var latest int
+		err := s.db.QueryRow(ctx, `
+			select coalesce(max(version), 0)
+			from secstore_secrets
+			where org_id = $1 and k = $2`,
+			orgID, key,
+		).Scan(&latest)
+		if err != nil {
+			return 0, fmt.Errorf("secstore: put: %w", err)
+		}
+		// The version is bound into the AAD, so a lost race means sealing
+		// again for the next number.
+		l := loc{orgID: orgID, key: key, version: latest + 1}
+		ok, err := s.insert(ctx, l, plaintext)
+		if err != nil {
+			return 0, fmt.Errorf("secstore: put: %w", err)
+		}
+		if ok {
+			return l.version, nil
+		}
 	}
-	_, err = s.db.Exec(ctx, `
-		insert into secstore_secrets (org_id, k, format, kek_id, dek_wrapped, ciphertext)
-		values ($1, $2, $3, $4, $5, $6)
-		on conflict (org_id, k) do update set
-			format      = excluded.format,
-			kek_id      = excluded.kek_id,
-			dek_wrapped = excluded.dek_wrapped,
-			ciphertext  = excluded.ciphertext,
-			updated_at  = now()`,
-		orgID, key, sl.format, sl.kekID, sl.dekWrapped, sl.ciphertext,
-	)
-	if err != nil {
-		return fmt.Errorf("secstore: put: %w", err)
-	}
-	return nil
+	return 0, fmt.Errorf("secstore: put %d/%q: too many concurrent writes", orgID, key)
 }
 
-// Create encrypts plaintext and stores it under (orgID, key), or returns
-// ErrExists if a secret is already stored there. Unlike Put, it never
-// replaces an existing value.
+// Create encrypts plaintext and stores it as version 1 of (orgID, key), or
+// returns ErrExists if the secret already exists. Unlike Put, it never adds
+// a version to an existing secret.
 func (s *Store) Create(ctx context.Context, orgID int64, key string, plaintext []byte) error {
-	sl, err := seal(ctx, s.kw, orgID, key, plaintext)
-	if err != nil {
-		return err
-	}
-	tag, err := s.db.Exec(ctx, `
-		insert into secstore_secrets (org_id, k, format, kek_id, dek_wrapped, ciphertext)
-		values ($1, $2, $3, $4, $5, $6)
-		on conflict (org_id, k) do nothing`,
-		orgID, key, sl.format, sl.kekID, sl.dekWrapped, sl.ciphertext,
-	)
+	ok, err := s.insert(ctx, loc{orgID: orgID, key: key, version: 1}, plaintext)
 	if err != nil {
 		return fmt.Errorf("secstore: create: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
+	if !ok {
 		return ErrExists
 	}
 	return nil
 }
 
-// Get returns the decrypted secret stored under (orgID, key), or
-// ErrNotFound.
-func (s *Store) Get(ctx context.Context, orgID int64, key string) ([]byte, error) {
-	var sl sealed
-	err := s.db.QueryRow(ctx, `
-		select format, kek_id, dek_wrapped, ciphertext
-		from secstore_secrets
-		where org_id = $1 and k = $2`,
-		orgID, key,
-	).Scan(&sl.format, &sl.kekID, &sl.dekWrapped, &sl.ciphertext)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
-	}
+// insert seals plaintext for l and stores it, reporting false if that
+// version already exists.
+func (s *Store) insert(ctx context.Context, l loc, plaintext []byte) (bool, error) {
+	sl, err := seal(ctx, s.kw, l, plaintext)
 	if err != nil {
-		return nil, fmt.Errorf("secstore: get: %w", err)
+		return false, err
 	}
-	return open(ctx, s.kw, orgID, key, sl)
+	tag, err := s.db.Exec(ctx, `
+		insert into secstore_secrets (org_id, k, version, format, kek_id, dek_wrapped, ciphertext)
+		values ($1, $2, $3, $4, $5, $6, $7)
+		on conflict (org_id, k, version) do nothing`,
+		l.orgID, l.key, l.version, sl.format, sl.kekID, sl.dekWrapped, sl.ciphertext,
+	)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
-// Delete removes the secret stored under (orgID, key), or returns
-// ErrNotFound.
+// Get returns the latest version of the secret stored under (orgID, key),
+// or ErrNotFound.
+func (s *Store) Get(ctx context.Context, orgID int64, key string) (Secret, error) {
+	return s.get(ctx, orgID, key, 0)
+}
+
+// GetVersion returns the given version of the secret stored under
+// (orgID, key), or ErrNotFound.
+func (s *Store) GetVersion(ctx context.Context, orgID int64, key string, version int) (Secret, error) {
+	if version < 1 {
+		return Secret{}, ErrNotFound
+	}
+	return s.get(ctx, orgID, key, version)
+}
+
+// get reads one version, or the latest one if version is 0.
+func (s *Store) get(ctx context.Context, orgID int64, key string, version int) (Secret, error) {
+	var sec Secret
+	var sl sealed
+	err := s.db.QueryRow(ctx, `
+		select version, created_at, format, kek_id, dek_wrapped, ciphertext
+		from secstore_secrets
+		where org_id = $1 and k = $2 and ($3 = 0 or version = $3)
+		order by version desc
+		limit 1`,
+		orgID, key, version,
+	).Scan(&sec.Version, &sec.CreatedAt, &sl.format, &sl.kekID, &sl.dekWrapped, &sl.ciphertext)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Secret{}, ErrNotFound
+	}
+	if err != nil {
+		return Secret{}, fmt.Errorf("secstore: get: %w", err)
+	}
+	sec.Value, err = open(ctx, s.kw, loc{orgID: orgID, key: key, version: sec.Version}, sl)
+	if err != nil {
+		return Secret{}, err
+	}
+	return sec, nil
+}
+
+// maxListLimit caps how many secrets List returns at once.
+const maxListLimit = 1000
+
+// List describes the org's secrets in key order, starting after the key
+// after ("" for the first page). It returns at most limit entries; a limit
+// of 0 or above maxListLimit means maxListLimit. Fewer than limit entries
+// means there are no more.
+func (s *Store) List(ctx context.Context, orgID int64, after string, limit int) ([]Info, error) {
+	if limit <= 0 || limit > maxListLimit {
+		limit = maxListLimit
+	}
+	rows, err := s.db.Query(ctx, `
+		select k, max(version), min(created_at), max(created_at)
+		from secstore_secrets
+		where org_id = $1 and k > $2
+		group by k
+		order by k
+		limit $3`,
+		orgID, after, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("secstore: list: %w", err)
+	}
+	infos, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Info, error) {
+		var in Info
+		err := r.Scan(&in.Key, &in.Version, &in.CreatedAt, &in.UpdatedAt)
+		return in, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("secstore: list: %w", err)
+	}
+	return infos, nil
+}
+
+// Versions describes every version of the secret stored under
+// (orgID, key), oldest first, or returns ErrNotFound.
+func (s *Store) Versions(ctx context.Context, orgID int64, key string) ([]VersionInfo, error) {
+	rows, err := s.db.Query(ctx, `
+		select version, created_at
+		from secstore_secrets
+		where org_id = $1 and k = $2
+		order by version`,
+		orgID, key,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("secstore: versions: %w", err)
+	}
+	vs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (VersionInfo, error) {
+		var v VersionInfo
+		err := r.Scan(&v.Version, &v.CreatedAt)
+		return v, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("secstore: versions: %w", err)
+	}
+	if len(vs) == 0 {
+		return nil, ErrNotFound
+	}
+	return vs, nil
+}
+
+// Delete removes every version of the secret stored under (orgID, key), or
+// returns ErrNotFound.
 func (s *Store) Delete(ctx context.Context, orgID int64, key string) error {
 	tag, err := s.db.Exec(ctx,
 		`delete from secstore_secrets where org_id = $1 and k = $2`,
@@ -151,14 +277,13 @@ func (s *Store) Delete(ctx context.Context, orgID int64, key string) error {
 }
 
 // RewrapAll re-wraps every DEK currently wrapped by oldKEKID with the
-// KeyWrapper's current key. Ciphertexts are left untouched. It returns the
-// number of secrets rewrapped; once no rows reference oldKEKID, it can be
-// retired.
+// KeyWrapper's current key, across all versions. Ciphertexts are left
+// untouched. It returns the number of versions rewrapped; once no rows
+// reference oldKEKID, it can be retired.
 func (s *Store) RewrapAll(ctx context.Context, oldKEKID string) (int, error) {
 	const batch = 100
 	type item struct {
-		orgID   int64
-		key     string
+		loc
 		format  int16
 		wrapped []byte
 	}
@@ -167,23 +292,24 @@ func (s *Store) RewrapAll(ctx context.Context, oldKEKID string) (int, error) {
 	for {
 		var lastOrg *int64
 		var lastKey string
+		var lastVersion int
 		if last != nil {
-			lastOrg, lastKey = &last.orgID, last.key
+			lastOrg, lastKey, lastVersion = &last.orgID, last.key, last.version
 		}
 		rows, err := s.db.Query(ctx, `
-			select org_id, k, format, dek_wrapped
+			select org_id, k, version, format, dek_wrapped
 			from secstore_secrets
-			where kek_id = $1 and ($2::bigint is null or (org_id, k) > ($2, $3))
-			order by org_id, k
-			limit $4`,
-			oldKEKID, lastOrg, lastKey, batch,
+			where kek_id = $1 and ($2::bigint is null or (org_id, k, version) > ($2, $3, $4))
+			order by org_id, k, version
+			limit $5`,
+			oldKEKID, lastOrg, lastKey, lastVersion, batch,
 		)
 		if err != nil {
 			return n, fmt.Errorf("secstore: rewrap: %w", err)
 		}
 		items, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (item, error) {
 			var it item
-			err := r.Scan(&it.orgID, &it.key, &it.format, &it.wrapped)
+			err := r.Scan(&it.orgID, &it.key, &it.version, &it.format, &it.wrapped)
 			return it, err
 		})
 		if err != nil {
@@ -191,7 +317,7 @@ func (s *Store) RewrapAll(ctx context.Context, oldKEKID string) (int, error) {
 		}
 
 		for _, it := range items {
-			if err := s.rewrap(ctx, oldKEKID, it.orgID, it.key, it.format, it.wrapped); err != nil {
+			if err := s.rewrap(ctx, oldKEKID, it.loc, it.format, it.wrapped); err != nil {
 				return n, err
 			}
 			n++
@@ -203,35 +329,35 @@ func (s *Store) RewrapAll(ctx context.Context, oldKEKID string) (int, error) {
 	}
 }
 
-func (s *Store) rewrap(ctx context.Context, oldKEKID string, orgID int64, key string, format int16, wrapped []byte) error {
-	if format != formatV1 {
-		return fmt.Errorf("secstore: rewrap %d/%q: unsupported format %d", orgID, key, format)
+func (s *Store) rewrap(ctx context.Context, oldKEKID string, l loc, format int16, wrapped []byte) error {
+	if format != formatV2 {
+		return fmt.Errorf("secstore: rewrap %d/%q v%d: unsupported format %d", l.orgID, l.key, l.version, format)
 	}
-	a := aad(format, purposeDEK, orgID, key)
+	a := aad(format, purposeDEK, l)
 	dek, err := s.kw.Unwrap(ctx, oldKEKID, wrapped, a)
 	if err != nil {
-		return fmt.Errorf("secstore: rewrap %d/%q: unwrap: %w", orgID, key, err)
+		return fmt.Errorf("secstore: rewrap %d/%q v%d: unwrap: %w", l.orgID, l.key, l.version, err)
 	}
 	defer clear(dek)
 
 	newID, newWrapped, err := s.kw.Wrap(ctx, dek, a)
 	if err != nil {
-		return fmt.Errorf("secstore: rewrap %d/%q: wrap: %w", orgID, key, err)
+		return fmt.Errorf("secstore: rewrap %d/%q v%d: wrap: %w", l.orgID, l.key, l.version, err)
 	}
 	if newID == oldKEKID {
 		return fmt.Errorf("secstore: rewrap: kek %q is still the primary", oldKEKID)
 	}
 
-	// Only replace the DEK we unwrapped: if a concurrent Put changed the row,
-	// it already carries a fresh DEK wrapped with the current key.
+	// Only replace the DEK we unwrapped, in case a concurrent RewrapAll got
+	// there first.
 	_, err = s.db.Exec(ctx, `
 		update secstore_secrets
-		set kek_id = $1, dek_wrapped = $2, updated_at = now()
-		where org_id = $3 and k = $4 and kek_id = $5 and dek_wrapped = $6`,
-		newID, newWrapped, orgID, key, oldKEKID, wrapped,
+		set kek_id = $1, dek_wrapped = $2
+		where org_id = $3 and k = $4 and version = $5 and kek_id = $6 and dek_wrapped = $7`,
+		newID, newWrapped, l.orgID, l.key, l.version, oldKEKID, wrapped,
 	)
 	if err != nil {
-		return fmt.Errorf("secstore: rewrap %d/%q: %w", orgID, key, err)
+		return fmt.Errorf("secstore: rewrap %d/%q v%d: %w", l.orgID, l.key, l.version, err)
 	}
 	return nil
 }
