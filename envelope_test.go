@@ -20,14 +20,14 @@ func TestSealOpen(t *testing.T) {
 	kr := testKeyring(t)
 	msg := []byte("hunter2")
 
-	sl, err := seal(ctx, kr, 42, "db-password", msg)
+	sl, err := seal(ctx, kr, loc{42, "db-password", 1}, msg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(sl.ciphertext, msg) {
 		t.Fatal("plaintext visible in ciphertext")
 	}
-	got, err := open(ctx, kr, 42, "db-password", sl)
+	got, err := open(ctx, kr, loc{42, "db-password", 1}, sl)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,20 +39,19 @@ func TestSealOpen(t *testing.T) {
 func TestOpenRejectsWrongContext(t *testing.T) {
 	ctx := context.Background()
 	kr := testKeyring(t)
-	sl, err := seal(ctx, kr, 42, "db-password", []byte("hunter2"))
+	sl, err := seal(ctx, kr, loc{42, "db-password", 1}, []byte("hunter2"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		orgID int64
-		key   string
-	}{
-		{43, "db-password"},
-		{-42, "db-password"},
-		{42, "api-token"},
+	for _, l := range []loc{
+		{43, "db-password", 1},
+		{-42, "db-password", 1},
+		{42, "api-token", 1},
+		{42, "db-password", 2},
+		{42, "db-password", 0},
 	} {
-		if _, err := open(ctx, kr, tc.orgID, tc.key, sl); err == nil {
-			t.Errorf("open(%d, %q) succeeded", tc.orgID, tc.key)
+		if _, err := open(ctx, kr, l, sl); err == nil {
+			t.Errorf("open(%+v) succeeded", l)
 		}
 	}
 }
@@ -60,31 +59,32 @@ func TestOpenRejectsWrongContext(t *testing.T) {
 func TestOpenRejectsTampering(t *testing.T) {
 	ctx := context.Background()
 	kr := testKeyring(t)
-	sl, err := seal(ctx, kr, 42, "k", []byte("hunter2"))
+	sl, err := seal(ctx, kr, loc{42, "k", 1}, []byte("hunter2"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	bad := sl
 	bad.ciphertext = bytes.Clone(sl.ciphertext)
 	bad.ciphertext[len(bad.ciphertext)-1] ^= 1
-	if _, err := open(ctx, kr, 42, "k", bad); err == nil {
+	if _, err := open(ctx, kr, loc{42, "k", 1}, bad); err == nil {
 		t.Error("tampered ciphertext accepted")
 	}
 	bad = sl
 	bad.dekWrapped = bytes.Clone(sl.dekWrapped)
 	bad.dekWrapped[0] ^= 1
-	if _, err := open(ctx, kr, 42, "k", bad); err == nil {
+	if _, err := open(ctx, kr, loc{42, "k", 1}, bad); err == nil {
 		t.Error("tampered dek accepted")
 	}
 	bad = sl
-	bad.format = 2
-	if _, err := open(ctx, kr, 42, "k", bad); err == nil {
+	bad.format = 1
+	if _, err := open(ctx, kr, loc{42, "k", 1}, bad); err == nil {
 		t.Error("unknown format accepted")
 	}
 }
 
 func TestAADBindsFormat(t *testing.T) {
-	if bytes.Equal(aad(1, purposeData, 42, "k"), aad(2, purposeData, 42, "k")) {
+	l := loc{42, "k", 1}
+	if bytes.Equal(aad(1, purposeData, l), aad(2, purposeData, l)) {
 		t.Fatal("format not part of AAD")
 	}
 }
