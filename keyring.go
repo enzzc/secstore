@@ -21,6 +21,11 @@ type KeyWrapper interface {
 	// the KEK that was used along with the wrapped key.
 	Wrap(ctx context.Context, dek, aad []byte) (kekID string, wrapped []byte, err error)
 	// Unwrap decrypts a key previously returned by Wrap.
+	//
+	// kekID is read back from the database, so anyone with write access
+	// to it controls the value. Implementations should only accept IDs
+	// they issued (for example, check them against an allowlist rather
+	// than building a KMS key name from them).
 	Unwrap(ctx context.Context, kekID string, wrapped, aad []byte) ([]byte, error)
 }
 
@@ -28,6 +33,10 @@ type KeyWrapper interface {
 // New DEKs are always wrapped with the primary key; any key in the ring can
 // unwrap. Rotating means adding a new key, making it primary, then calling
 // Store.RewrapAll for the old one before removing it.
+//
+// Wrapping uses random 96-bit nonces, so a single KEK should wrap well under
+// 2^32 DEKs in its lifetime. Every Put and every rewrap counts as one.
+// Rotate long before reaching that.
 type Keyring struct {
 	primary string
 	aeads   map[string]cipher.AEAD

@@ -4,7 +4,32 @@
 // Secrets are versioned: every write adds an immutable version, and every
 // version gets its own random AES-256-GCM data encryption key (DEK).
 // The DEK is wrapped by a key encryption key (KEK) provided by a KeyWrapper
-// and stored next to the ciphertext. Postgres only ever sees ciphertext.
+// and stored next to the ciphertext.
+//
+// # Threat model
+//
+// Secret values and DEKs are encrypted before they reach Postgres, so
+// someone who can read the database (or a backup of it) without access to
+// the KEKs cannot recover them.
+//
+// Everything else in the table is stored in the clear: org IDs, key names,
+// version numbers, timestamps, KEK IDs, and the length of every value
+// (AES-GCM does not pad, so ciphertext length is plaintext length plus a
+// fixed overhead). Don't put sensitive information in key names.
+//
+// Each ciphertext is authenticated together with its org, key and version,
+// so someone who can write to the database cannot make a row decrypt under
+// a different org, key or version, nor edit it undetected. They can still:
+//
+//   - delete rows, so that Get returns an older version or ErrNotFound;
+//   - restore rows saved earlier. In particular, Delete followed by Put
+//     starts numbering again at version 1, so a saved copy of the old
+//     version 1 can be written back and will decrypt to the old value.
+//
+// In other words, secstore does not protect against rollback by a
+// database writer. Callers that need that guarantee must keep state
+// outside the database, for instance the latest version they expect, and
+// check it with GetVersion or against Secret.Version.
 package secstore
 
 import (
@@ -278,8 +303,16 @@ func (s *Store) Delete(ctx context.Context, orgID int64, key string) error {
 
 // RewrapAll re-wraps every DEK currently wrapped by oldKEKID with the
 // KeyWrapper's current key, across all versions. Ciphertexts are left
-// untouched. It returns the number of versions rewrapped; once no rows
-// reference oldKEKID, it can be retired.
+// untouched. It returns the number of versions rewrapped.
+//
+// Only retire oldKEKID once no rows reference it: rows it still wraps can
+// never be decrypted again. Every process must have stopped using it as
+// primary before RewrapAll runs, otherwise rows they write meanwhile can be
+// missed. Check that
+//
+//	select count(*) from secstore_secrets where kek_id = <oldKEKID>
+//
+// returns 0 before removing the key.
 func (s *Store) RewrapAll(ctx context.Context, oldKEKID string) (int, error) {
 	const batch = 100
 	type item struct {

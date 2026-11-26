@@ -32,9 +32,13 @@ type loc struct {
 // aad binds a ciphertext to its envelope format, its purpose and its
 // location. Strings are length-prefixed so the encoding is unambiguous.
 // Binding the key name means rows can't be swapped between keys of the same
-// org, and binding the version means an old version can't be copied over a
-// newer one, without failing authentication. Binding the format means
-// editing the format column can't downgrade how a row is read.
+// org, and binding the version means an old version's blobs can't be copied
+// into a newer version's row, without failing authentication. Binding the
+// format means editing the format column can't downgrade how a row is read.
+//
+// This does not prevent rollback: deleting the newest rows, or restoring a
+// saved row after Delete reset the numbering, still decrypts. See the
+// package documentation.
 func aad(format int16, purpose string, l loc) []byte {
 	b := appendString(nil, "secstore")
 	b = binary.BigEndian.AppendUint16(b, uint16(format))

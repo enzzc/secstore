@@ -262,7 +262,9 @@ func TestStoreRejectsSwappedRows(t *testing.T) {
 		t.Fatalf("swapped row decrypted to %q", got.Value)
 	}
 
-	// Rolling a secret back: copy version 1's blobs over version 2.
+	// Copying version 1's blobs into version 2's row must fail. (Deleting
+	// version 2 outright is a rollback secstore can't detect; see the
+	// package documentation.)
 	mustPut(t, s, 42, "c", "old password", 1)
 	mustPut(t, s, 42, "c", "new password", 2)
 	if _, err := db.Exec(ctx, `
