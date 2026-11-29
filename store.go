@@ -276,6 +276,50 @@ func (s *Store) Delete(ctx context.Context, orgID int64, key string) error {
 	return nil
 }
 
+// ErrKeep is returned by Prune when asked to keep fewer than one version:
+// Delete removes a secret entirely.
+var ErrKeep = errors.New("secstore: prune must keep at least one version")
+
+// Prune deletes all but the latest keep versions of the secret stored under
+// (orgID, key), and returns how many it deleted, or ErrNotFound. The latest
+// version always stays, so version numbers keep rising after a prune and an
+// old ciphertext can never come back as a current version. It suits values
+// rewritten often, such as refreshed OAuth tokens; call it after Put, in the
+// same transaction to make the pair atomic (see WithDB).
+func (s *Store) Prune(ctx context.Context, orgID int64, key string, keep int) (int, error) {
+	if keep < 1 {
+		return 0, ErrKeep
+	}
+	// One statement, so it sees one snapshot: the cutoff is the oldest
+	// version to keep (none when there are keep versions or fewer), and the
+	// existence check sees the rows before the delete.
+	var deleted int
+	var exists bool
+	err := s.db.QueryRow(ctx, `
+		with cutoff as (
+			select version from secstore_secrets
+			where org_id = $1 and k = $2
+			order by version desc
+			offset $3 - 1 limit 1
+		), gone as (
+			delete from secstore_secrets s using cutoff
+			where s.org_id = $1 and s.k = $2 and s.version < cutoff.version
+			returning 1
+		)
+		select
+			(select count(*) from gone),
+			exists (select 1 from secstore_secrets where org_id = $1 and k = $2)`,
+		orgID, key, keep,
+	).Scan(&deleted, &exists)
+	if err != nil {
+		return 0, fmt.Errorf("secstore: prune: %w", err)
+	}
+	if !exists {
+		return 0, ErrNotFound
+	}
+	return deleted, nil
+}
+
 // RewrapAll re-wraps every DEK currently wrapped by oldKEKID with the
 // KeyWrapper's current key, across all versions. Ciphertexts are left
 // untouched. It returns the number of versions rewrapped; once no rows
