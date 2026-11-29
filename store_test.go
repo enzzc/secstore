@@ -109,6 +109,54 @@ func TestVersions(t *testing.T) {
 	}
 }
 
+func TestPrune(t *testing.T) {
+	ctx := context.Background()
+	s := New(testDB(t), testKeyring(t))
+
+	if _, err := s.Prune(ctx, 42, "k", 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Prune of a missing secret: %v", err)
+	}
+	for i, v := range []string{"a", "b", "c", "d", "e"} {
+		mustPut(t, s, 42, "k", v, i+1)
+	}
+	mustPut(t, s, 43, "k", "other org", 1)
+	mustPut(t, s, 42, "other", "other key", 1)
+
+	for _, keep := range []int{0, -1} {
+		if _, err := s.Prune(ctx, 42, "k", keep); !errors.Is(err, ErrKeep) {
+			t.Fatalf("Prune(keep=%d): %v", keep, err)
+		}
+	}
+	if n, err := s.Prune(ctx, 42, "k", 5); err != nil || n != 0 {
+		t.Fatalf("Prune keeping every version = %d, %v", n, err)
+	}
+	if n, err := s.Prune(ctx, 42, "k", 2); err != nil || n != 3 {
+		t.Fatalf("Prune(keep=2) = %d, %v; want 3 deleted", n, err)
+	}
+	vs, err := s.Versions(ctx, 42, "k")
+	if err != nil || len(vs) != 2 || vs[0].Version != 4 || vs[1].Version != 5 {
+		t.Fatalf("Versions after Prune = %+v, %v", vs, err)
+	}
+	if got, err := s.Get(ctx, 42, "k"); err != nil || string(got.Value) != "e" {
+		t.Fatalf("Get after Prune = %+v, %v", got, err)
+	}
+	// Numbering goes on from the latest version, never back to 1.
+	mustPut(t, s, 42, "k", "f", 6)
+	if n, err := s.Prune(ctx, 42, "k", 1); err != nil || n != 2 {
+		t.Fatalf("Prune(keep=1) = %d, %v; want 2 deleted", n, err)
+	}
+	if vs, _ := s.Versions(ctx, 42, "k"); len(vs) != 1 || vs[0].Version != 6 {
+		t.Fatalf("Versions after Prune(keep=1) = %+v", vs)
+	}
+	// Other orgs and keys are untouched.
+	if got, err := s.Get(ctx, 43, "k"); err != nil || string(got.Value) != "other org" {
+		t.Fatalf("other org after Prune: %+v, %v", got, err)
+	}
+	if got, err := s.Get(ctx, 42, "other"); err != nil || string(got.Value) != "other key" {
+		t.Fatalf("other key after Prune: %+v, %v", got, err)
+	}
+}
+
 func TestPutConcurrent(t *testing.T) {
 	ctx := context.Background()
 	url := os.Getenv("SECSTORE_TEST_DATABASE_URL")
