@@ -307,10 +307,16 @@ var ErrKeep = errors.New("secstore: prune must keep at least one version")
 
 // Prune deletes all but the latest keep versions of the secret stored under
 // (orgID, key), and returns how many it deleted, or ErrNotFound. The latest
-// version always stays, so version numbers keep rising after a prune and an
-// old ciphertext can never come back as a current version. It suits values
-// rewritten often, such as refreshed OAuth tokens; call it after Put, in the
-// same transaction to make the pair atomic (see WithDB).
+// version always stays, so version numbers keep rising after a prune, unlike
+// after Delete. It suits values rewritten often, such as refreshed OAuth
+// tokens; call it after Put, in the same transaction to make the pair atomic
+// (see WithDB). Put followed by Prune is also the way to replace a leaked
+// value: Delete then Put restarts at version 1, which lets someone with
+// database write access substitute a saved copy of the old version 1 (see
+// the package documentation).
+//
+// Deleted rows are not securely erased: they can remain in WAL, backups and
+// dead tuples until those are recycled.
 func (s *Store) Prune(ctx context.Context, orgID int64, key string, keep int) (int, error) {
 	if keep < 1 {
 		return 0, ErrKeep

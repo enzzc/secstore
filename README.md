@@ -4,8 +4,9 @@ A small envelope-encrypted secret store on PostgreSQL, for Go.
 
 - **Envelope encryption.** Every version of every secret gets its own random
   AES-256-GCM data key (DEK). A key encryption key (KEK) wraps the DEK, and
-  the wrapped DEK is stored next to the ciphertext. Postgres only ever sees
-  ciphertext.
+  the wrapped DEK is stored next to the ciphertext. Secret values never reach
+  Postgres in the clear (key names and other metadata do; see
+  [Threat model](#threat-model)).
 - **Versioned.** Every write adds an immutable version; reads return the
   latest unless you ask for one. `Prune` drops old versions.
 - **Scoped by org.** Secrets live under `(org ID, key)`. The org, key,
@@ -95,6 +96,11 @@ deleted, err := store.Prune(ctx, org, "oauth/github", 1)
 err = store.Delete(ctx, org, "stripe/api-key") // every version
 ```
 
+To replace a leaked value, `Put` the new one and then `Prune(…, 1)`, rather
+than `Delete` and `Put` again: `Delete` restarts numbering at version 1,
+which lets someone with database write access swap a saved copy of the old
+version 1 back in (see [Threat model](#threat-model)).
+
 `WithDB` runs a store inside your transaction, for example to make a write
 and its prune atomic, or to write a secret with the row that uses it:
 
@@ -168,7 +174,10 @@ choices, from simplest to strongest:
   KMS key never leaves the KMS.
 
 A KEK ID that is a short hash of the key (`"kek-" + hex(sha256(kek)[:6])`)
-names it without a registry and without revealing anything about it.
+names it without a registry. Only do this with random keys such as those
+from `GenerateKey`: the ID is stored in every row, and for a key derived from
+a password or other guessable input it would let anyone who reads the
+database check guesses offline. A date (`"kek-2026-12"`) works just as well.
 
 `secstore.GenerateKey()` returns a fresh random 32-byte key.
 
@@ -190,7 +199,8 @@ For example, with AWS KMS (encryption context standing in for the AAD):
 ```go
 type kmsWrapper struct {
 	client *kms.Client
-	keyID  string // the KMS key new DEKs are wrapped with
+	keyID  string          // the KMS key (ARN or alias) new DEKs are wrapped with
+	known  map[string]bool // key ARNs allowed to unwrap, current and past
 }
 
 func (w kmsWrapper) Wrap(ctx context.Context, dek, aad []byte) (string, []byte, error) {
@@ -202,10 +212,16 @@ func (w kmsWrapper) Wrap(ctx context.Context, dek, aad []byte) (string, []byte, 
 	if err != nil {
 		return "", nil, err
 	}
-	return w.keyID, out.CiphertextBlob, nil
+	// Store the key ARN KMS actually used, not w.keyID: if that is an alias,
+	// rows would stop decrypting once the alias points to another key.
+	return *out.KeyId, out.CiphertextBlob, nil
 }
 
 func (w kmsWrapper) Unwrap(ctx context.Context, kekID string, wrapped, aad []byte) ([]byte, error) {
+	// kekID comes from the database: only pass on key ARNs you expect.
+	if !w.known[kekID] {
+		return nil, fmt.Errorf("unknown kek %q", kekID)
+	}
 	out, err := w.client.Decrypt(ctx, &kms.DecryptInput{
 		KeyId:             &kekID,
 		CiphertextBlob:    wrapped,
@@ -220,6 +236,33 @@ func (w kmsWrapper) Unwrap(ctx context.Context, kekID string, wrapped, aad []byt
 
 That makes one KMS call per read and write. If that's too many, keep the
 KEKs in a `Keyring` and have the KMS decrypt them once at startup instead.
+Note that KMS logs the encryption context in CloudTrail, so org IDs and key
+names end up there.
+
+## Threat model
+
+**Protected:** secret values. Someone who can read the database or its
+backups, but has no KEK, learns nothing about them. Someone who can write to
+it can't move a row to another org, key or version, or edit one, without
+decryption failing.
+
+**Not protected:**
+
+- **Metadata.** Org IDs, key names, version numbers, timestamps, KEK IDs and
+  the length of every value are stored in the clear. Don't put anything
+  sensitive in key names.
+- **Rollback by a database writer.** Deleting the newest rows makes `Get`
+  return an older version; restoring rows saved earlier brings old values
+  back. If you need to detect that, keep the version you expect outside the
+  database and check `Secret.Version`, or read with `GetVersion`.
+- **Secure erasure.** `Delete` and `Prune` remove rows, but old ciphertexts
+  can remain in WAL, backups and dead tuples, and stay decryptable while the
+  KEK that wrapped them exists.
+- **A compromised application.** The process holding the KEKs can decrypt
+  everything.
+
+The package documentation has the details. To report a vulnerability, see
+[SECURITY.md](SECURITY.md).
 
 ## License
 
