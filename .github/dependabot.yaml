@@ -1,14 +1,15 @@
 version: 2
+# Versions must be at least two weeks old before they are proposed.
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "daily"
     cooldown:
-      default-days: 10
+      default-days: 14
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:
       interval: "daily"
     cooldown:
-      default-days: 10
+      default-days: 14
